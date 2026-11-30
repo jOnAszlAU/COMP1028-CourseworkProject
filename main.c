@@ -626,6 +626,136 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
     free(matched_names);
 }
 
+// displays collection and inverted index statistics (Option 4)
+void show_statistics(Document *docs, int doc_count, long total_terms,
+                     int index_built, int vocab_count, long total_postings) {
+    int max_idx = 0;
+    int min_idx = 0;
+
+    for (int i = 1; i < doc_count; i++) {
+        if (docs[i].total_terms > docs[max_idx].total_terms) {
+            max_idx = i;
+        }
+        if (docs[i].total_terms < docs[min_idx].total_terms) {
+            min_idx = i;
+        }
+    }
+
+    double avg_terms = (doc_count > 0) ? ((double)total_terms / (double)doc_count) : 0.0;
+
+    printf("\n=== Collection & Index Statistics ===\n");
+    printf("Total Documents Loaded : %d\n", doc_count);
+    printf("Total Searchable Terms : %ld\n", total_terms);
+    printf("Average Terms / Doc    : %.2f\n", avg_terms);
+    printf("Longest Document       : [ID %d] %s (%d terms)\n",
+           docs[max_idx].doc_id, docs[max_idx].filepath, docs[max_idx].total_terms);
+    printf("Shortest Document      : [ID %d] %s (%d terms)\n",
+           docs[min_idx].doc_id, docs[min_idx].filepath, docs[min_idx].total_terms);
+
+    printf("\n--- Inverted Index Statistics ---\n");
+    if (index_built) {
+        double avg_postings = (vocab_count > 0) ? ((double)total_postings / (double)vocab_count) : 0.0;
+        printf("Unique Indexed Terms   : %d\n", vocab_count);
+        printf("Total Posting Entries  : %ld\n", total_postings);
+        printf("Average Docs / Term    : %.2f\n", avg_postings);
+    } else {
+        printf("Index Status           : Not built yet (run Option 2 first).\n");
+    }
+}
+
+// displays metadata and a text preview for a chosen document ID (Option 6)
+void view_document(Document *docs, int doc_count, int index_built) {
+    char input[50];
+    printf("Enter Document ID to view (1-%d): ", doc_count);
+
+    if (fgets(input, sizeof(input), stdin) == NULL) {
+        return;
+    }
+
+    int target_id = parse_non_negative_int(input);
+    if (target_id < 1 || target_id > doc_count) {
+        printf("Invalid Document ID. Please enter a number between 1 and %d.\n", doc_count);
+        return;
+    }
+
+    int idx = target_id - 1;
+    printf("\n=== Document Details ===\n");
+    printf("Document ID      : %d\n", docs[idx].doc_id);
+    printf("File Path        : %s\n", docs[idx].filepath);
+    printf("Searchable Terms : %d\n", docs[idx].total_terms);
+    if (index_built) {
+        printf("Unique Terms     : %d\n", docs[idx].unique_terms);
+    }
+    printf("--- Content Preview ---\n");
+
+    FILE *fp = fopen(docs[idx].filepath, "r");
+    if (fp == NULL) {
+        printf("Error: Could not open '%s'.\n", docs[idx].filepath);
+        return;
+    }
+
+    int ch;
+    int chars_printed = 0;
+    while ((ch = fgetc(fp)) != EOF && chars_printed < 1000) {
+        putchar(ch);
+        chars_printed++;
+    }
+
+    if (ch != EOF) {
+        printf("\n... [Preview truncated at 1000 characters]");
+    }
+    printf("\n-----------------------\n");
+    fclose(fp);
+}
+
+// exports collection, index, and per-document statistics to report.txt (Option 7)
+void save_report(const char *report_filename, Document *docs, int doc_count, long total_terms,
+                 int index_built, int vocab_count, long total_postings) {
+    FILE *fp = fopen(report_filename, "w");
+    if (fp == NULL) {
+        printf("Error: Could not create report file '%s'.\n", report_filename);
+        return;
+    }
+
+    double avg_terms = (doc_count > 0) ? ((double)total_terms / (double)doc_count) : 0.0;
+
+    fprintf(fp, "============================================================\n");
+    fprintf(fp, "DOCUMENT SEARCH & INFORMATION RETRIEVAL SYSTEM REPORT\n");
+    fprintf(fp, "============================================================\n\n");
+
+    fprintf(fp, "1. COLLECTION STATISTICS\n");
+    fprintf(fp, "------------------------------------------------------------\n");
+    fprintf(fp, "Total Documents Loaded : %d\n", doc_count);
+    fprintf(fp, "Total Searchable Terms : %ld\n", total_terms);
+    fprintf(fp, "Average Terms / Doc    : %.2f\n\n", avg_terms);
+
+    fprintf(fp, "2. INVERTED INDEX STATISTICS\n");
+    fprintf(fp, "------------------------------------------------------------\n");
+    if (index_built) {
+        double avg_postings = (vocab_count > 0) ? ((double)total_postings / (double)vocab_count) : 0.0;
+        fprintf(fp, "Unique Indexed Terms   : %d\n", vocab_count);
+        fprintf(fp, "Total Posting Entries  : %ld\n", total_postings);
+        fprintf(fp, "Average Docs / Term    : %.2f\n\n", avg_postings);
+    } else {
+        fprintf(fp, "Index Status           : Not built yet\n\n");
+    }
+
+    fprintf(fp, "3. DOCUMENT SUMMARY\n");
+    fprintf(fp, "------------------------------------------------------------\n");
+    fprintf(fp, "%-8s %-42s %-14s %-14s\n", "Doc ID", "File Path", "Total Terms", "Unique Terms");
+    fprintf(fp, "------------------------------------------------------------------------------\n");
+    for (int i = 0; i < doc_count; i++) {
+        fprintf(fp, "%-8d %-42s %-14d %-14d\n",
+                docs[i].doc_id,
+                docs[i].filepath,
+                docs[i].total_terms,
+                docs[i].unique_terms);
+    }
+
+    fclose(fp);
+    printf("Report successfully saved to '%s'.\n", report_filename);
+}
+
 // starts the program, runs the menu, and cleans up all allocated memory
 int main(void) {
     // reserve storage for the largest allowed document collection
@@ -659,8 +789,10 @@ int main(void) {
         printf("1. Load Document Collection\n");
         printf("2. Build Inverted Index\n");
         printf("3. Search Query\n");
-        printf("4. disabled momentarily\n");
+        printf("4. Show Statistics\n");
         printf("5. Set Top Results Count (Current: %d)\n", top_k);
+        printf("6. View Document\n");
+        printf("7. Save Report\n");
         printf("0. Exit\n");
         printf("Select an option: ");
 
@@ -740,6 +872,14 @@ int main(void) {
                 }
                 break;*/
 
+            case 4:
+                if (!docs_loaded) {
+                    printf("Please load the document collection first (Option 1).\n");
+                    break;
+                }
+                show_statistics(docs, doc_count, total_terms, index_built, vocab_count, total_postings);
+                break;
+
             case 5:
                 printf("Enter number of top results to display (e.g., 5 or 10): ");
                 if (fgets(input, sizeof(input), stdin) != NULL) {
@@ -756,9 +896,25 @@ int main(void) {
                 }
                 break;
 
+            case 6:
+                if (!docs_loaded) {
+                    printf("Please load the document collection first (Option 1).\n");
+                    break;
+                }
+                view_document(docs, doc_count, index_built);
+                break;
+
+            case 7:
+                if (!docs_loaded) {
+                    printf("Please load the document collection first (Option 1).\n");
+                    break;
+                }
+                save_report("report.txt", docs, doc_count, total_terms, index_built, vocab_count, total_postings);
+                break;
+
             default:
                 // keep the menu running and explain the allowed options
-                printf("Invalid option. Please choose 0-5.\n");
+                printf("Invalid option. Please choose 0-7.\n");
                 break;
         }
     }
