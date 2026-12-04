@@ -3,52 +3,16 @@
 #include <string.h>
 #include <ctype.h>
 #include <math.h>
+#include "common.h"
+#include "index.h"
+#include "tokenizer.h"
+#include "persistent.h"
 
-// limits for the data structures used by the search system
-// this is the biggest size allowed for one word buffer
-// only 49 letters can be stored in practice, because the 50th slot holds '\0'
-// that '\0' is the c-language end marker, so c knows where the word string stops
-#define MAX_WORD_LEN 50
-#define MAX_PATH_LEN 256
-#define MAX_DOCS 20000
-#define MAX_QUERY_LEN 256
-#define MAX_QUERY_WORDS 20
-
-// basic information about one text document
-typedef struct Document{
-    int doc_id; // unique number assigned when the document is loaded
-    char filepath[MAX_PATH_LEN]; // location of the document on disk
-    int total_terms; // number of searchable words in the document
-    int unique_terms; // number of different searchable words in the document
-    int is_valid; // 1 means this document can be used, 0 means it cannot
-} Document;
-
-// one entry in a term's posting list
-// a posting list is basically a small record of every document that contains a word
-// for example, "cat" can have one posting for document 1 and another for document 7
-// the postings explain: this document has the word, and this is how many times
-typedef struct PostingNode {
-    int doc_id; // document that contains this term
-    int term_freq; // number of times the term appears in that document
-    struct PostingNode *next; // pointer to the next posting, like a chain link
-} PostingNode;
-
-// one searchable term in the inverted index
-typedef struct VocabEntry {
-    char term[MAX_WORD_LEN]; // normalized lowercase word
-    int doc_freq; // number of documents containing this term
-    // postings is the linked posting list for this term
-    // it says which documents contain the term and how often it appears in each
-    PostingNode *postings;
-} VocabEntry;
-
-// all ranking information collected for one search match
-typedef struct SearchResult {
-    int doc_id; // document number for this match
-    double score; // tf-idf score used to rank the match
-    int matched_count; // number of unique query terms found here
-    char matched_list[256]; // readable list of matching query terms
-} SearchResult;
+#if defined(_WIN32) || defined(_WIN64)
+#include <windows.h>
+#else
+#include <dirent.h>
+#endif
 
 // common words that are skipped because they usually do not help search ranking
 const char *STOPWORDS[] = {
@@ -115,100 +79,120 @@ int is_stopword(const char *word) {
     return 0;
 }
 
-// searches the vocabulary and returns a term's position, or -1 when missing
-int find_term_index(VocabEntry *vocab, int vocab_count, const char *term) {
-    for (int i = 0; i < vocab_count; i++) {
-        // exact text match means this is the requested term
-        if (strcmp(vocab[i].term, term) == 0) {
-            return i;
+// checks if a file has no extension or ends with .txt
+int is_valid_corpus_file(char filename[]) {
+    // skip hidden files that start with a dot
+    if (filename[0] == '.') {
+        return 0;
+    }
+
+    // find the length of the filename and look for the last dot
+    int len = 0;
+    int last_dot = -1;
+    while (filename[len] != '\0') {
+        if (filename[len] == '.') {
+            last_dot = len;
+        }
+        len++;
+    }
+
+    // if there is no dot, it is an extensionless file, so accept it
+    if (last_dot == -1) {
+        return 1;
+    }
+
+    // check if the characters after the dot are "txt" (in upper or lower case)
+    if (len - last_dot == 4) {
+        char c1 = tolower((unsigned char)filename[last_dot + 1]);
+        char c2 = tolower((unsigned char)filename[last_dot + 2]);
+        char c3 = tolower((unsigned char)filename[last_dot + 3]);
+
+        if (c1 == 't' && c2 == 'x' && c3 == 't') {
+            return 1;
         }
     }
-    return -1;
+
+    return 0;
 }
 
-void add_to_index(VocabEntry **vocab_ptr, int *vocab_count, int *vocab_capacity,
-                  const char *term, int doc_id, int *is_new_in_doc) {
-    // assume this is not the first time the term appears in this document
-    *is_new_in_doc = 0;
-    VocabEntry *vocab = *vocab_ptr;
+// looks through a folder and writes all valid file paths into filelist.txt
+void scan_folder(char folder_path[], FILE *out_file, int *file_count) {
+#ifdef _WIN32
+    char search_path[MAX_PATH_LEN];
+    sprintf(search_path, "%s\\*", folder_path);
 
-    // find the term or add it below if this is the first time it was seen
-    int idx = find_term_index(vocab, *vocab_count, term);
-
-    if (idx == -1) {
-        // grow the dynamic vocabulary array when it runs out of room
-        if (*vocab_count >= *vocab_capacity) {
-            int new_cap = (*vocab_capacity == 0) ? 1024 : (*vocab_capacity * 2);
-            VocabEntry *temp = realloc(vocab, new_cap * sizeof(VocabEntry));
-            if (temp == NULL) {
-                printf("Error: Out of memory expanding vocabulary.\n");
-                return;
-            }
-            vocab = temp;
-            *vocab_ptr = vocab;
-            *vocab_capacity = new_cap;
-        }
-
-        // create a new vocabulary entry with an empty posting list
-        idx = *vocab_count;
-        strcpy(vocab[idx].term, term);
-        vocab[idx].doc_freq = 0;
-        vocab[idx].postings = NULL;
-        (*vocab_count)++;
-    }
-
-    // walk the term's posting list to find the current document
-    // the first node might be document 1, then it points to document 7, and so on
-    // prev remembers the last node in case a new node needs to be attached
-    PostingNode *curr = vocab[idx].postings;
-    PostingNode *prev = NULL;
-
-    while (curr != NULL) {
-        if ((*curr).doc_id == doc_id) {
-            // this document already has the term, so just increase its frequency
-            // for example, "cat" going from 1 to 2 means cat appeared twice here
-            (*curr).term_freq++;
-            return;
-        }
-        prev = curr;
-        curr = (*curr).next;
-    }
-
-    // no posting exists for this document, so allocate and append a new node
-    PostingNode *new_node = malloc(sizeof(PostingNode));
-    if (new_node == NULL) {
-        printf("Error: Out of memory allocating posting node.\n");
+    WIN32_FIND_DATAA file_info;
+    HANDLE hFind = FindFirstFileA(search_path, &file_info);
+    if (hFind == INVALID_HANDLE_VALUE) {
         return;
     }
-    (*new_node).doc_id = doc_id;
-    (*new_node).term_freq = 1;
-    (*new_node).next = NULL;
 
-    if (prev == NULL) {
-        // this is the first posting for the term
-        vocab[idx].postings = new_node;
-    } else {
-        // connect the new posting after the current final node
-        (*prev).next = new_node;
+    do {
+        if (strcmp(file_info.cFileName, ".") == 0 || strcmp(file_info.cFileName, "..") == 0) {
+            continue;
+        }
+
+        char full_path[MAX_PATH_LEN];
+        sprintf(full_path, "%s/%s", folder_path, file_info.cFileName);
+
+        // if it is a subfolder, scan inside it too
+        if (file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            scan_folder(full_path, out_file, file_count);
+        } else {
+            if (is_valid_corpus_file(file_info.cFileName) == 1) {
+                fprintf(out_file, "%s\n", full_path);
+                (*file_count)++;
+            }
+        }
+    } while (FindNextFileA(hFind, &file_info) != 0);
+
+    FindClose(hFind);
+#else
+    DIR *dir = opendir(folder_path);
+    if (dir == NULL) {
+        return;
     }
 
-    // this term now appears in one more document
-    vocab[idx].doc_freq++;
-    *is_new_in_doc = 1;
-}
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp((*entry).d_name, ".") == 0 || strcmp((*entry).d_name, "..") == 0) {
+            continue;
+        }
 
-// frees every posting node and then the vocabulary array
-void free_index(VocabEntry *vocab, int vocab_count) {
-    for (int i = 0; i < vocab_count; i++) {
-        PostingNode *curr = vocab[i].postings;
-        while (curr != NULL) {
-            // save the next pointer before freeing the current node
-            PostingNode *next_node = (*curr).next;
-            free(curr);
-            curr = next_node;
+        char full_path[MAX_PATH_LEN];
+        sprintf(full_path, "%s/%s", folder_path, (*entry).d_name);
+
+        // try opening as a folder first to see if it is a subfolder
+        DIR *sub_dir = opendir(full_path);
+        if (sub_dir != NULL) {
+            closedir(sub_dir);
+            scan_folder(full_path, out_file, file_count);
+        } else {
+            if (is_valid_corpus_file((*entry).d_name) == 1) {
+                fprintf(out_file, "%s\n", full_path);
+                (*file_count)++;
+            }
         }
     }
-    free(vocab);
+
+    closedir(dir);
+#endif
+}
+
+// creates filelist.txt from the given corpus folder
+int create_filelist(char folder_path[], char list_filename[]) {
+    FILE *out_file = fopen(list_filename, "w");
+    if (out_file == NULL) {
+        printf("Error: Could not create '%s'.\n", list_filename);
+        return 0;
+    }
+
+    int file_count = 0;
+    scan_folder(folder_path, out_file, &file_count);
+    fclose(out_file);
+
+    printf("Created '%s' with %d files from '%s'.\n", list_filename, file_count, folder_path);
+    return file_count;
 }
 
 // opens filelist.txt, checks each listed document, and records valid documents
@@ -793,6 +777,8 @@ int main(void) {
         printf("5. Set Top Results Count (Current: %d)\n", top_k);
         printf("6. View Document\n");
         printf("7. Save Report\n");
+        printf("8. Save Inverted Index\n");
+        printf("9. Load Inverted Index\n");
         printf("0. Exit\n");
         printf("Select an option: ");
 
@@ -816,6 +802,27 @@ int main(void) {
                     printf("Document collection is already loaded (%d documents).\n", doc_count);
                     break;
                 }
+
+                {
+                    char folder_path[MAX_PATH_LEN];
+                    printf("Enter corpus folder name or path (or press Enter for 'corpus'): ");
+                    if (fgets(folder_path, sizeof(folder_path), stdin) != NULL) {
+                        folder_path[strcspn(folder_path, "\r\n")] = '\0';
+                        if (folder_path[0] == '\0') {
+                            strcpy(folder_path, "corpus");
+                        }
+                    } else {
+                        strcpy(folder_path, "corpus");
+                    }
+
+                    // generate filelist.txt first
+                    int found = create_filelist(folder_path, "filelist.txt");
+                    if (found == 0) {
+                        printf("No valid files found in '%s'.\n", folder_path);
+                        break;
+                    }
+                }
+
                 printf("Loading documents from 'filelist.txt'...\n");
                 doc_count = load_document_collection("filelist.txt", docs, &total_terms);
                 if (doc_count > 0) {
@@ -910,6 +917,33 @@ int main(void) {
                     break;
                 }
                 save_report("report.txt", docs, doc_count, total_terms, index_built, vocab_count, total_postings);
+                break;
+
+            case 8:
+                if (!index_built) {
+                    printf("Please build the inverted index first (Option 2).\n");
+                    break;
+                }
+                if (save_index("index.dat", docs, doc_count, total_terms, vocab, vocab_count)) {
+                    printf("Inverted index saved to 'index.dat'.\n");
+                }
+                break;
+
+            case 9:
+                if (index_built) {
+                    free_index(vocab, vocab_count);
+                    vocab = NULL;
+                    vocab_count = 0;
+                    vocab_capacity = 0;
+                    index_built = 0;
+                    docs_loaded = 0;
+                }
+                if (load_index("index.dat", docs, &doc_count, &total_terms,
+                            &vocab, &vocab_count, &vocab_capacity, &total_postings)) {
+                    docs_loaded = 1;
+                    index_built = 1;
+                    printf("Loaded index: %d documents, %d unique terms.\n", doc_count, vocab_count);
+                }
                 break;
 
             default:
