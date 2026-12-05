@@ -652,9 +652,79 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
     free(matched_names);
 }
 
+// prints a text-based horizontal bar chart of the most frequent terms (up to top_n)
+// pass target_doc_id = -1 for collection-wide frequencies, or a doc_id (1..N) for one document
+void print_term_frequency_summaries(const char *title, VocabEntry *vocab, int vocab_count,
+                                int target_doc_id, int top_n) {
+    if (top_n > 10) {
+        top_n = 10;
+    }
+
+    char top_terms[10][MAX_WORD_LEN];
+    int top_freqs[10] = {0};
+
+    // scan every word in the inverted index without modifying vocab
+    for (int v = 0; v < vocab_count; v++) {
+        int freq = 0;
+        PostingNode *p = vocab[v].postings;
+
+        while (p != NULL) {
+            if (target_doc_id == -1 || (*p).doc_id == target_doc_id) {
+                freq += (*p).term_freq;
+            }
+            p = (*p).next;
+        }
+
+        if (freq <= 0) {
+            continue;
+        }
+
+        // insert into top_terms/top_freqs if this term ranks among the highest counts
+        int pos = -1;
+        for (int k = 0; k < top_n; k++) {
+            if (freq > top_freqs[k] ||
+               (freq == top_freqs[k] && top_freqs[k] > 0 && strcmp(vocab[v].term, top_terms[k]) < 0)) {
+                pos = k;
+                break;
+            }
+        }
+
+        if (pos != -1) {
+            for (int shift = top_n - 1; shift > pos; shift--) {
+                top_freqs[shift] = top_freqs[shift - 1];
+                strcpy(top_terms[shift], top_terms[shift - 1]);
+            }
+            top_freqs[pos] = freq;
+            strcpy(top_terms[pos], vocab[v].term);
+        }
+    }
+
+    printf("\n--- %s ---\n", title);
+    if (top_freqs[0] == 0) {
+        printf("No indexed terms available to display.\n");
+        return;
+    }
+
+    int max_freq = top_freqs[0];
+    int max_bar_width = 25;
+
+    for (int i = 0; i < top_n && top_freqs[i] > 0; i++) {
+        int bar_len = (top_freqs[i] * max_bar_width) / max_freq;
+        if (bar_len == 0) {
+            bar_len = 1;
+        }
+
+        printf("%-15s | ", top_terms[i]);
+        for (int b = 0; b < bar_len; b++) {
+            putchar('#');
+        }
+        printf(" (%d)\n", top_freqs[i]);
+    }
+}
+
 // displays collection and inverted index statistics (Option 4)
 void show_statistics(Document *docs, int doc_count, long total_terms,
-                     int index_built, int vocab_count, long total_postings) {
+                     int index_built, VocabEntry *vocab, int vocab_count, long total_postings) {
     int max_idx = 0;
     int min_idx = 0;
 
@@ -684,13 +754,16 @@ void show_statistics(Document *docs, int doc_count, long total_terms,
         printf("Unique Indexed Terms   : %d\n", vocab_count);
         printf("Total Posting Entries  : %ld\n", total_postings);
         printf("Average Docs / Term    : %.2f\n", avg_postings);
-    } else {
+        // visual summary of top 10 terms across the entire collection
+        print_term_frequency_summaries("Top 10 Collection Terms (Visual Summary)", vocab, vocab_count, -1, 10);
+    } 
+    else {
         printf("Index Status           : Not built yet (run Option 2 first).\n");
     }
 }
 
-// displays metadata and a text preview for a chosen document ID (Option 6)
-void view_document(Document *docs, int doc_count, int index_built) {
+// displays document details and a text preview for a chosen document ID (Option 6)
+void view_document(Document *docs, int doc_count, int index_built, VocabEntry *vocab, int vocab_count) {
     char input[50];
     printf("Enter Document ID to view (1-%d): ", doc_count);
 
@@ -732,9 +805,16 @@ void view_document(Document *docs, int doc_count, int index_built) {
     }
     printf("\n-----------------------\n");
     fclose(fp);
+    // visual summary of top 5 terms inside this specific document
+    if (index_built) {
+        print_term_frequency_summaries("Top 5 Terms in This Document", vocab, vocab_count, docs[idx].doc_id, 5);
+    }
+    else {
+        printf("Tip: Build the inverted index (Option 2) to also view this document's term-frequency chart.\n");
+    }
 }
 
-// exports collection, index, and per-document statistics to report.txt (Option 7)
+// exports collection, index, and document summary statistics to report.txt (Option 7)
 void save_report(const char *report_filename, Document *docs, int doc_count, long total_terms,
                  int index_built, int vocab_count, long total_postings) {
     FILE *fp = fopen(report_filename, "w");
@@ -926,7 +1006,7 @@ int main(void) {
                     printf("Please load the document collection first (Option 1).\n");
                     break;
                 }
-                show_statistics(docs, doc_count, total_terms, index_built, vocab_count, total_postings);
+                show_statistics(docs, doc_count, total_terms, index_built, vocab, vocab_count, total_postings);
                 break;
 
             case 5:
@@ -950,7 +1030,7 @@ int main(void) {
                     printf("Please load the document collection first (Option 1).\n");
                     break;
                 }
-                view_document(docs, doc_count, index_built);
+                view_document(docs, doc_count, index_built, vocab, vocab_count);
                 break;
 
             case 7:
@@ -990,7 +1070,7 @@ int main(void) {
 
             default:
                 // keep the menu running and explain the allowed options
-                printf("Invalid option. Please choose 0-7.\n");
+                printf("Invalid option. Please choose 0-9.\n");
                 break;
         }
     }
