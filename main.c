@@ -442,6 +442,7 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
                   VocabEntry *vocab, int vocab_count, int top_k) {
     // store unique normalized query terms, with a hard limit of 20
     char query_words[MAX_QUERY_WORDS][MAX_WORD_LEN];
+    int is_wildcard_query[MAX_QUERY_WORDS] = {0}; //Track which words are wildcards
     int valid_query_terms = 0;
 
     // temporary word buffer shared across the tokenizer loop
@@ -456,7 +457,7 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
     for (int i = 0; ; i++) {
         unsigned char ch = (unsigned char)raw_query[i];
 
-        if (ch != '\0' && isalpha(ch)) {
+        if (ch != '\0' && (isalpha(ch) || ch == '*')) {
             if (buffer_index < MAX_WORD_LEN - 1) {
                 word_buffer[buffer_index++] = (char)tolower(ch);
             }
@@ -467,6 +468,21 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
                 buffer_index = 0;
 
                 if (!is_stopword(word_buffer) && valid_query_terms < MAX_QUERY_WORDS) {
+                    
+                    int len = strlen(word_buffer);
+                  int has_wildcard = 0;
+                  if (len > 0 && word_buffer[len - 1] == '*') {
+                      has_wildcard = 1;
+                      word_buffer[len - 1] = '\0'; // Strip the '*' to keep just the prefix string
+                  }
+
+                  // Prevent empty prefix (e.g. if user typed "*") from matching everything
+                  if (word_buffer[0] == '\0') {
+                      continue;
+                  }
+
+                  // check for repeated terms already accepted from this query
+
                     // check for repeated terms already accepted from this query
                     int duplicate = 0;
                     for (int q = 0; q < valid_query_terms; q++) {
@@ -478,6 +494,7 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
                     if (!duplicate) {
                         // remember this unique searchable term
                         strcpy(query_words[valid_query_terms], word_buffer);
+                        is_wildcard_query[valid_query_terms] = has_wildcard; // Save the wildcard flag!
                         valid_query_terms++;
                     }
                 }
@@ -509,35 +526,60 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
         return;
     }
 
-    // process each unique query term
+    // Process each unique query term
     for (int q = 0; q < valid_query_terms; q++) {
-        int vocab_idx = find_term_index(vocab, vocab_count, query_words[q]);
+        
+        // CASE A: Wildcard Search (e.g., "energ*")
+        if (is_wildcard_query[q]) {
+            // Loop through all entries in the inverted index vocabulary
+            for (int v_idx = 0; v_idx < vocab_count; v_idx++) {
+                // Check if the indexed term starts with our query prefix
+                if (strncmp(vocab[v_idx].term, query_words[q], strlen(query_words[q])) == 0) {
+                    
+                    if (vocab[v_idx].doc_freq > 0) {
+                        double idf = log((double)doc_count / (double)vocab[v_idx].doc_freq) + 1.0;
 
-        if (vocab_idx != -1 && vocab[vocab_idx].doc_freq > 0) {
-            // idf rewards terms that occur in fewer documents
-            double idf = log((double)doc_count / (double)vocab[vocab_idx].doc_freq) + 1.0;
+                        PostingNode *p = vocab[v_idx].postings;
+                        while (p != NULL) {
+                            int arr_idx = (*p).doc_id - 1;
+                            if (arr_idx >= 0 && arr_idx < doc_count) {
+                                double tf = (double)(*p).term_freq / (double)docs[arr_idx].total_terms;
+                                doc_scores[arr_idx] += (tf * idf) * 100.0;
 
-            // visit every document containing this query term
-            // p starts at the first posting node in this term's posting list
-            // each posting tells us a document id and that term's frequency in it
-            // p then moves to the next posting
-            PostingNode *p = vocab[vocab_idx].postings;
-            while (p != NULL) {
-                int arr_idx = (*p).doc_id - 1;
-                if (arr_idx >= 0 && arr_idx < doc_count) {
-                    // tf normalizes frequency by the document's searchable term count
-                    double tf = (double)(*p).term_freq / (double)docs[arr_idx].total_terms;
-                    // scale the tf-idf value by 100 for a readable score
-                    doc_scores[arr_idx] += (tf * idf) * 100.0;
-
-                    if (matched_counts[arr_idx] > 0) {
-                        // separate multiple matched terms with a comma
-                        strcat(matched_names[arr_idx], ", ");
+                                if (matched_counts[arr_idx] > 0) {
+                                    strcat(matched_names[arr_idx], ", ");
+                                }
+                                strcat(matched_names[arr_idx], vocab[v_idx].term);
+                                matched_counts[arr_idx]++;
+                            }
+                            p = (*p).next;
+                        }
                     }
-                    strcat(matched_names[arr_idx], query_words[q]);
-                    matched_counts[arr_idx]++;
                 }
-                p = (*p).next;
+            }
+        } 
+        // CASE B: Standard Exact Search (e.g., "energy")
+        else {
+            int vocab_idx = find_term_index(vocab, vocab_count, query_words[q]);
+
+            if (vocab_idx != -1 && vocab[vocab_idx].doc_freq > 0) {
+                double idf = log((double)doc_count / (double)vocab[vocab_idx].doc_freq) + 1.0;
+
+                PostingNode *p = vocab[vocab_idx].postings;
+                while (p != NULL) {
+                    int arr_idx = (*p).doc_id - 1;
+                    if (arr_idx >= 0 && arr_idx < doc_count) {
+                        double tf = (double)(*p).term_freq / (double)docs[arr_idx].total_terms;
+                        doc_scores[arr_idx] += (tf * idf) * 100.0;
+
+                        if (matched_counts[arr_idx] > 0) {
+                            strcat(matched_names[arr_idx], ", ");
+                        }
+                        strcat(matched_names[arr_idx], query_words[q]);
+                        matched_counts[arr_idx]++;
+                    }
+                    p = (*p).next;
+                }
             }
         }
     }
