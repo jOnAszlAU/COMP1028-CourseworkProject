@@ -295,9 +295,7 @@ int load_document_collection(const char *list_filename, Document *docs, long *to
 }
 
 // reads every loaded document and adds its terms to the inverted index
-void build_inverted_index(Document *docs, int doc_count,
-                          VocabEntry **vocab_ptr, int *vocab_count, int *vocab_capacity,
-                          long *total_postings_out) {
+void build_inverted_index(Document *docs, int doc_count, VocabEntry **vocab_ptr, int *vocab_count, int *vocab_capacity, long *total_postings_out) {
     // count the number of document-to-term posting nodes created
     long total_postings = 0;
 
@@ -437,19 +435,102 @@ void sort_results(SearchResult *results, int count) {
     }
 }
 
-// tokenizes a query, ranks matching documents with tf-idf, and prints the top results
+// reads the start of a matched document and prints a short snippet around the first query match
+void print_snippet(const char *filepath,
+                   char query_words[][MAX_WORD_LEN],
+                   int is_wildcard_query[],
+                   int valid_query_terms) {
+    FILE *fp = fopen(filepath, "r");
+    if (fp == NULL) {
+        printf("       Snippet: [Could not open file]\n");
+        return;
+    }
+
+    // read up to 4096 characters into a clean single-line buffer (newlines become spaces)
+    char text[4097];
+    char lower_text[4097];
+    int len = 0;
+    int ch;
+
+    while ((ch = fgetc(fp)) != EOF && len < 4096) {
+        if (ch == '\r' || ch == '\n' || ch == '\t') {
+            // collapse repeated whitespace/newlines into a single space
+            if (len > 0 && text[len - 1] != ' ') {
+                text[len] = ' ';
+                lower_text[len] = ' ';
+                len++;
+            }
+        } else {
+            text[len] = (char)ch;
+            lower_text[len] = (char)tolower((unsigned char)ch);
+            len++;
+        }
+    }
+    text[len] = '\0';
+    lower_text[len] = '\0';
+    fclose(fp);
+
+    // scan lower_text word-by-word to find the earliest matching query term
+    int match_pos = -1;
+    int i = 0;
+    while (i < len) {
+        if (isalpha((unsigned char)lower_text[i])) {
+            int word_start = i;
+            while (i < len && isalpha((unsigned char)lower_text[i])) {
+                i++;
+            }
+            int word_len = i - word_start;
+
+            for (int q = 0; q < valid_query_terms; q++) {
+                int q_len = (int)strlen(query_words[q]);
+                if (is_wildcard_query[q]) {
+                    if (word_len >= q_len &&
+                        strncmp(&lower_text[word_start], query_words[q], q_len) == 0) {
+                        match_pos = word_start;
+                        break;
+                    }
+                } else {
+                    if (word_len == q_len &&
+                        strncmp(&lower_text[word_start], query_words[q], q_len) == 0) {
+                        match_pos = word_start;
+                        break;
+                    }
+                }
+            }
+
+            if (match_pos != -1) {
+                break;
+            }
+        } else {
+            i++;
+        }
+    }
+
+    // fallback to the start of the document if the match occurred past the first 4096 chars
+    if (match_pos == -1) {
+        match_pos = 0;
+    }
+
+    // extract ~40 chars before and ~60 chars after the match
+    int start = (match_pos > 40) ? (match_pos - 40) : 0;
+    int end = (start + 100 < len) ? (start + 100) : len;
+
+    printf("       Snippet: %s", (start > 0) ? "..." : "");
+    for (int k = start; k < end; k++) {
+        putchar(text[k]);
+    }
+    printf("%s\n\n", (end < len) ? "..." : "");
+}
+
+// tokenizes a query, supports Boolean AND / OR, ranks matches with tf-idf, and prints top results
 void search_query(const char *raw_query, Document *docs, int doc_count,
                   VocabEntry *vocab, int vocab_count, int top_k) {
-    // store unique normalized query terms, with a hard limit of 20
     char query_words[MAX_QUERY_WORDS][MAX_WORD_LEN];
-    int is_wildcard_query[MAX_QUERY_WORDS] = {0}; //Track which words are wildcards
+    int is_wildcard_query[MAX_QUERY_WORDS] = {0};
     int valid_query_terms = 0;
+    int require_all = 0; // 0 = OR (default, match at least 1 term), 1 = AND (must match all terms)
+    char ignored_stopwords[256] = "";
 
-    // temporary word buffer shared across the tokenizer loop
-    // it holds only the word currently being read, not the whole search query
-    // buffer_index says how many letters are currently in the buffer
-    // for a 50-character buffer size, the highest usable letter slot is 48
-    // slot 49 is reserved for '\0', which is the c string end marker
     char word_buffer[MAX_WORD_LEN];
     int buffer_index = 0;
 
@@ -463,27 +544,50 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
             }
         } else {
             if (buffer_index > 0) {
-                // finish a word whenever punctuation or whitespace arrives
                 word_buffer[buffer_index] = '\0';
                 buffer_index = 0;
 
-                if (!is_stopword(word_buffer) && valid_query_terms < MAX_QUERY_WORDS) {
-                    
-                    int len = strlen(word_buffer);
-                  int has_wildcard = 0;
-                  if (len > 0 && word_buffer[len - 1] == '*') {
-                      has_wildcard = 1;
-                      word_buffer[len - 1] = '\0'; // Strip the '*' to keep just the prefix string
-                  }
+                // detect Boolean operators before stopword filtering
+                if (strcmp(word_buffer, "and") == 0) {
+                    require_all = 1;
+                } else if (strcmp(word_buffer, "or") == 0) {
+                    require_all = 0;
+                } else if (is_stopword(word_buffer)) {
+                    // record the ignored stopword so we can inform the user
+                    size_t cur_len = strlen(ignored_stopwords);
+                    size_t word_len = strlen(word_buffer);
+                    if (cur_len + word_len + 3 < sizeof(ignored_stopwords)) {
+                        if (cur_len > 0) {
+                            strcat(ignored_stopwords, ", ");
+                        }
+                        strcat(ignored_stopwords, word_buffer);
+                    }
+                } else if (valid_query_terms < MAX_QUERY_WORDS) {
+                    int len = (int)strlen(word_buffer);
+                    int has_wildcard = 0;
+                    if (len > 0 && word_buffer[len - 1] == '*') {
+                        has_wildcard = 1;
+                        word_buffer[len - 1] = '\0';
+                    }
 
-                  // Prevent empty prefix (e.g. if user typed "*") from matching everything
-                  if (word_buffer[0] == '\0') {
-                      continue;
-                  }
+                    // also catch prefixes that become stopwords after stripping '*' (e.g., "a*", "the*")
+                    if (word_buffer[0] == '\0' || is_stopword(word_buffer)) {
+                        if (word_buffer[0] != '\0') {
+                            size_t cur_len = strlen(ignored_stopwords);
+                            size_t word_len = strlen(word_buffer);
+                            if (cur_len + word_len + 3 < sizeof(ignored_stopwords)) {
+                                if (cur_len > 0) {
+                                    strcat(ignored_stopwords, ", ");
+                                }
+                                strcat(ignored_stopwords, word_buffer);
+                            }
+                        }
+                        if (ch == '\0') {
+                            break;
+                        }
+                        continue;
+                    }
 
-                  // check for repeated terms already accepted from this query
-
-                    // check for repeated terms already accepted from this query
                     int duplicate = 0;
                     for (int q = 0; q < valid_query_terms; q++) {
                         if (strcmp(query_words[q], word_buffer) == 0) {
@@ -492,50 +596,51 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
                         }
                     }
                     if (!duplicate) {
-                        // remember this unique searchable term
                         strcpy(query_words[valid_query_terms], word_buffer);
-                        is_wildcard_query[valid_query_terms] = has_wildcard; // Save the wildcard flag!
+                        is_wildcard_query[valid_query_terms] = has_wildcard;
                         valid_query_terms++;
                     }
                 }
             }
             if (ch == '\0') {
-                // the null terminator means the tokenizer is finished
                 break;
             }
         }
     }
 
-    // stop now if the query had only stopwords or non-letters
     if (valid_query_terms == 0) {
-        printf("Query contains no valid searchable terms.\n");
+        if (ignored_stopwords[0] != '\0') {
+            printf("Note: Ignored stopwords (%s). No searchable keywords remained in your query.\n",
+                   ignored_stopwords);
+        } else {
+            printf("Query contains no valid searchable terms.\n");
+        }
         return;
     }
 
-    // allocate one score, match count, and matched-name text per document
     double *doc_scores = calloc(doc_count, sizeof(double));
     int *matched_counts = calloc(doc_count, sizeof(int));
     char (*matched_names)[256] = calloc(doc_count, sizeof(*matched_names));
 
     if (doc_scores == NULL || matched_counts == NULL || matched_names == NULL) {
         printf("Error: Out of memory during search.\n");
-        // free any allocations that succeeded before the combined failure
         free(doc_scores);
         free(matched_counts);
         free(matched_names);
         return;
     }
 
-    // Process each unique query term
+    // score each unique query term
     for (int q = 0; q < valid_query_terms; q++) {
-        
-        // CASE A: Wildcard Search (e.g., "energ*")
         if (is_wildcard_query[q]) {
-            // Loop through all entries in the inverted index vocabulary
+            // track whether this document already matched at least one expansion of this wildcard term
+            int *matched_this_term = calloc(doc_count, sizeof(int));
+            if (matched_this_term == NULL) {
+                continue;
+            }
+
             for (int v_idx = 0; v_idx < vocab_count; v_idx++) {
-                // Check if the indexed term starts with our query prefix
                 if (strncmp(vocab[v_idx].term, query_words[q], strlen(query_words[q])) == 0) {
-                    
                     if (vocab[v_idx].doc_freq > 0) {
                         double idf = log((double)doc_count / (double)vocab[v_idx].doc_freq) + 1.0;
 
@@ -546,20 +651,24 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
                                 double tf = (double)(*p).term_freq / (double)docs[arr_idx].total_terms;
                                 doc_scores[arr_idx] += (tf * idf) * 100.0;
 
-                                if (matched_counts[arr_idx] > 0) {
+                                if (matched_names[arr_idx][0] != '\0') {
                                     strcat(matched_names[arr_idx], ", ");
                                 }
                                 strcat(matched_names[arr_idx], vocab[v_idx].term);
-                                matched_counts[arr_idx]++;
+
+                                // increment matched_counts once per query slot so AND checks stay accurate
+                                if (!matched_this_term[arr_idx]) {
+                                    matched_counts[arr_idx]++;
+                                    matched_this_term[arr_idx] = 1;
+                                }
                             }
                             p = (*p).next;
                         }
                     }
                 }
             }
-        } 
-        // CASE B: Standard Exact Search (e.g., "energy")
-        else {
+            free(matched_this_term);
+        } else {
             int vocab_idx = find_term_index(vocab, vocab_count, query_words[q]);
 
             if (vocab_idx != -1 && vocab[vocab_idx].doc_freq > 0) {
@@ -584,24 +693,28 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
         }
     }
 
-    // count how many documents contain at least one query term
+    // apply Boolean AND vs OR filter
+    int required_matches = require_all ? valid_query_terms : 1;
+
     int total_matches = 0;
     for (int i = 0; i < doc_count; i++) {
-        if (matched_counts[i] > 0) {
+        if (matched_counts[i] >= required_matches) {
             total_matches++;
         }
     }
 
-    // return cleanly if no document matched the query
     if (total_matches == 0) {
-        printf("No documents matched your query.\n");
+        if (require_all) {
+            printf("No documents matched your AND query.\n");
+        } else {
+            printf("No documents matched your query.\n");
+        }
         free(doc_scores);
         free(matched_counts);
         free(matched_names);
         return;
     }
 
-    // allocate the final compact result array
     SearchResult *results = malloc(total_matches * sizeof(SearchResult));
     if (results == NULL) {
         printf("Error: Out of memory storing results.\n");
@@ -611,10 +724,9 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
         return;
     }
 
-    // copy only matching documents into the result array
     int r_idx = 0;
     for (int i = 0; i < doc_count; i++) {
-        if (matched_counts[i] > 0) {
+        if (matched_counts[i] >= required_matches) {
             results[r_idx].doc_id = docs[i].doc_id;
             results[r_idx].score = doc_scores[i];
             results[r_idx].matched_count = matched_counts[i];
@@ -623,14 +735,15 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
         }
     }
 
-    // rank the compact result array using the sorting rules
     sort_results(results, total_matches);
 
-    // never request more rows than the number of actual matches
     int results_to_show = (total_matches < top_k) ? total_matches : top_k;
 
-    // print the query and a simple table header
     printf("\nSearch query: %s\n", raw_query);
+    if (ignored_stopwords[0] != '\0') {
+        printf("Note: Ignored stopword(s) [%s] - results reflect only valid keywords.\n",
+               ignored_stopwords);
+    }
     printf("Top %d results (out of %d matching documents):\n", results_to_show, total_matches);
     printf("%-6s %-42s %-10s %s\n", "Rank", "File", "Score", "Matched Terms");
     printf("----------------------------------------------------------------------------------\n");
@@ -643,9 +756,9 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
                docs[arr_idx].filepath,
                results[rank].score,
                results[rank].matched_list);
+        print_snippet(docs[arr_idx].filepath, query_words, is_wildcard_query, valid_query_terms);
     }
 
-    // release temporary search allocations
     free(results);
     free(doc_scores);
     free(matched_counts);
@@ -654,8 +767,7 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
 
 // prints a text-based horizontal bar chart of the most frequent terms (up to top_n)
 // pass target_doc_id = -1 for collection-wide frequencies, or a doc_id (1..N) for one document
-void print_term_frequency_summaries(const char *title, VocabEntry *vocab, int vocab_count,
-                                int target_doc_id, int top_n) {
+void print_term_frequency_summaries(const char *title, VocabEntry *vocab, int vocab_count, int target_doc_id, int top_n) {
     if (top_n > 10) {
         top_n = 10;
     }
@@ -723,8 +835,7 @@ void print_term_frequency_summaries(const char *title, VocabEntry *vocab, int vo
 }
 
 // displays collection and inverted index statistics (Option 4)
-void show_statistics(Document *docs, int doc_count, long total_terms,
-                     int index_built, VocabEntry *vocab, int vocab_count, long total_postings) {
+void show_statistics(Document *docs, int doc_count, long total_terms, int index_built, VocabEntry *vocab, int vocab_count, long total_postings) {
     int max_idx = 0;
     int min_idx = 0;
 
@@ -815,8 +926,7 @@ void view_document(Document *docs, int doc_count, int index_built, VocabEntry *v
 }
 
 // exports collection, index, and document summary statistics to report.txt (Option 7)
-void save_report(const char *report_filename, Document *docs, int doc_count, long total_terms,
-                 int index_built, int vocab_count, long total_postings) {
+void save_report(const char *report_filename, Document *docs, int doc_count, long total_terms, int index_built, int vocab_count, long total_postings) {
     FILE *fp = fopen(report_filename, "w");
     if (fp == NULL) {
         printf("Error: Could not create report file '%s'.\n", report_filename);
