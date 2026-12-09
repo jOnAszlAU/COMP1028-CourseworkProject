@@ -5,7 +5,6 @@
 #include <math.h>
 #include "common.h"
 #include "index.h"
-#include "tokenizer.h"
 #include "persistent.h"
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -744,15 +743,16 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
         printf("Note: Ignored stopword(s) [%s] - results reflect only valid keywords.\n",
                ignored_stopwords);
     }
-    printf("Top %d results (out of %d matching documents):\n", results_to_show, total_matches);
-    printf("%-6s %-42s %-10s %s\n", "Rank", "File", "Score", "Matched Terms");
-    printf("----------------------------------------------------------------------------------\n");
+printf("Top %d results (out of %d matching documents):\n", results_to_show, total_matches);
+    printf("%-6s %-8s %-42s %-10s %s\n", "Rank", "Doc ID", "File", "Score", "Matched Terms");
+    printf("-------------------------------------------------------------------------------------------\n");
 
     // print each selected result in rank order
     for (int rank = 0; rank < results_to_show; rank++) {
         int arr_idx = results[rank].doc_id - 1;
-        printf("%-6d %-42s %-10.2f %s\n",
+        printf("%-6d %-8d %-42s %-10.2f %s\n",
                rank + 1,
+               results[rank].doc_id,
                docs[arr_idx].filepath,
                results[rank].score,
                results[rank].matched_list);
@@ -1097,19 +1097,6 @@ int main(void) {
                     search_query(input, docs, doc_count, vocab, vocab_count, top_k);
                 }
                 break;
-
-            /* this temporarily disabled option could inspect one term's postings
-            case 4:
-                if (!index_built) {
-                    printf("Please build the inverted index first (Option 2).\n");
-                    break;
-                }
-                printf("Enter a term to inspect: ");
-                if (fgets(input, sizeof(input), stdin) != NULL) {
-                    input[strcspn(input, "\r\n")] = '\0';
-                    inspect_term_postings(input, vocab, vocab_count);
-                }
-                break;*/
 
             case 4:
                 if (!docs_loaded) {
