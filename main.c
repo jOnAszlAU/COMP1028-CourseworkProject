@@ -117,6 +117,7 @@ int is_valid_corpus_file(char filename[]) {
 // looks through a folder and writes all valid file paths into filelist.txt
 void scan_folder(char folder_path[], FILE *out_file, int *file_count) {
 #ifdef _WIN32
+    // build a windows search path and start walking the folder
     char search_path[MAX_PATH_LEN];
     sprintf(search_path, "%s\\*", folder_path);
 
@@ -127,6 +128,7 @@ void scan_folder(char folder_path[], FILE *out_file, int *file_count) {
     }
 
     do {
+        // ignore the special folder entries in the search results
         if (strcmp(file_info.cFileName, ".") == 0 || strcmp(file_info.cFileName, "..") == 0) {
             continue;
         }
@@ -147,6 +149,7 @@ void scan_folder(char folder_path[], FILE *out_file, int *file_count) {
 
     FindClose(hFind);
 #else
+    // open the folder and walk through each entry on linux/mac
     DIR *dir = opendir(folder_path);
     if (dir == NULL) {
         return;
@@ -154,6 +157,7 @@ void scan_folder(char folder_path[], FILE *out_file, int *file_count) {
 
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
+        // skip the same dot entries used for navigation
         if (strcmp((*entry).d_name, ".") == 0 || strcmp((*entry).d_name, "..") == 0) {
             continue;
         }
@@ -537,6 +541,7 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
     for (int i = 0; ; i++) {
         unsigned char ch = (unsigned char)raw_query[i];
 
+        // letters and '*' are kept together as one query token
         if (ch != '\0' && (isalpha(ch) || ch == '*')) {
             if (buffer_index < MAX_WORD_LEN - 1) {
                 word_buffer[buffer_index++] = (char)tolower(ch);
@@ -587,6 +592,7 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
                         continue;
                     }
 
+                    // only add a term once so repeated words do not double-count
                     int duplicate = 0;
                     for (int q = 0; q < valid_query_terms; q++) {
                         if (strcmp(query_words[q], word_buffer) == 0) {
@@ -607,6 +613,7 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
         }
     }
 
+    // stop early if the query has no useful terms left
     if (valid_query_terms == 0) {
         if (ignored_stopwords[0] != '\0') {
             printf("Note: Ignored stopwords (%s). No searchable keywords remained in your query.\n",
@@ -617,6 +624,7 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
         return;
     }
 
+    // keep separate scores and match counts for every document
     double *doc_scores = calloc(doc_count, sizeof(double));
     int *matched_counts = calloc(doc_count, sizeof(int));
     char (*matched_names)[256] = calloc(doc_count, sizeof(*matched_names));
@@ -673,6 +681,7 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
             if (vocab_idx != -1 && vocab[vocab_idx].doc_freq > 0) {
                 double idf = log((double)doc_count / (double)vocab[vocab_idx].doc_freq) + 1.0;
 
+                // add this exact term's tf-idf contribution to each matching document
                 PostingNode *p = vocab[vocab_idx].postings;
                 while (p != NULL) {
                     int arr_idx = (*p).doc_id - 1;
@@ -714,6 +723,7 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
         return;
     }
 
+    // make a short ranked-results array for only the documents that matched
     SearchResult *results = malloc(total_matches * sizeof(SearchResult));
     if (results == NULL) {
         printf("Error: Out of memory storing results.\n");
@@ -724,6 +734,7 @@ void search_query(const char *raw_query, Document *docs, int doc_count,
     }
 
     int r_idx = 0;
+    // copy the matching document details into the ranking array
     for (int i = 0; i < doc_count; i++) {
         if (matched_counts[i] >= required_matches) {
             results[r_idx].doc_id = docs[i].doc_id;
@@ -750,10 +761,20 @@ printf("Top %d results (out of %d matching documents):\n", results_to_show, tota
     // print each selected result in rank order
     for (int rank = 0; rank < results_to_show; rank++) {
         int arr_idx = results[rank].doc_id - 1;
+
+        // truncate from the left if the path is longer than the 42-char column
+        char display_path[43];
+        int path_len = (int)strlen(docs[arr_idx].filepath);
+        if (path_len > 42) {
+            sprintf(display_path, "...%s", docs[arr_idx].filepath + (path_len - 35));
+        } else {
+            strcpy(display_path, docs[arr_idx].filepath);
+        }
+
         printf("%-6d %-8d %-42s %-10.2f %s\n",
                rank + 1,
                results[rank].doc_id,
-               docs[arr_idx].filepath,
+               display_path,
                results[rank].score,
                results[rank].matched_list);
         print_snippet(docs[arr_idx].filepath, query_words, is_wildcard_query, valid_query_terms);
@@ -767,7 +788,7 @@ printf("Top %d results (out of %d matching documents):\n", results_to_show, tota
 
 // prints a text-based horizontal bar chart of the most frequent terms (up to top_n)
 // pass target_doc_id = -1 for collection-wide frequencies, or a doc_id (1..N) for one document
-void print_term_frequency_summaries(const char *title, VocabEntry *vocab, int vocab_count, int target_doc_id, int top_n) {
+void fprint_term_frequency_summaries(FILE *out, const char *title, VocabEntry *vocab, int vocab_count, int target_doc_id, int top_n) {
     if (top_n > 10) {
         top_n = 10;
     }
@@ -811,9 +832,9 @@ void print_term_frequency_summaries(const char *title, VocabEntry *vocab, int vo
         }
     }
 
-    printf("\n--- %s ---\n", title);
+    fprintf(out, "\n--- %s ---\n", title);
     if (top_freqs[0] == 0) {
-        printf("No indexed terms available to display.\n");
+        fprintf(out, "No indexed terms available to display.\n");
         return;
     }
 
@@ -826,12 +847,17 @@ void print_term_frequency_summaries(const char *title, VocabEntry *vocab, int vo
             bar_len = 1;
         }
 
-        printf("%-15s | ", top_terms[i]);
+        fprintf(out, "%-15s | ", top_terms[i]);
         for (int b = 0; b < bar_len; b++) {
-            putchar('#');
+            fputc('#', out);
         }
-        printf(" (%d)\n", top_freqs[i]);
+        fprintf(out, " (%d)\n", top_freqs[i]);
     }
+}
+
+// prints the visual term-frequency summary to the console
+void print_term_frequency_summaries(const char *title, VocabEntry *vocab, int vocab_count, int target_doc_id, int top_n) {
+    fprint_term_frequency_summaries(stdout, title, vocab, vocab_count, target_doc_id, top_n);
 }
 
 // displays collection and inverted index statistics (Option 4)
@@ -839,6 +865,7 @@ void show_statistics(Document *docs, int doc_count, long total_terms, int index_
     int max_idx = 0;
     int min_idx = 0;
 
+    // find the longest and shortest documents by searchable term count
     for (int i = 1; i < doc_count; i++) {
         if (docs[i].total_terms > docs[max_idx].total_terms) {
             max_idx = i;
@@ -878,6 +905,7 @@ void view_document(Document *docs, int doc_count, int index_built, VocabEntry *v
     char input[50];
     printf("Enter Document ID to view (1-%d): ", doc_count);
 
+    // read and validate the document id before touching the array
     if (fgets(input, sizeof(input), stdin) == NULL) {
         return;
     }
@@ -896,8 +924,9 @@ void view_document(Document *docs, int doc_count, int index_built, VocabEntry *v
     if (index_built) {
         printf("Unique Terms     : %d\n", docs[idx].unique_terms);
     }
-    printf("--- Content Preview ---\n");
+    printf("\n--- Content Preview ---\n");
 
+    // print at most 1000 characters from the start of the selected file
     FILE *fp = fopen(docs[idx].filepath, "r");
     if (fp == NULL) {
         printf("Error: Could not open '%s'.\n", docs[idx].filepath);
@@ -926,11 +955,23 @@ void view_document(Document *docs, int doc_count, int index_built, VocabEntry *v
 }
 
 // exports collection, index, and document summary statistics to report.txt (Option 7)
-void save_report(const char *report_filename, Document *docs, int doc_count, long total_terms, int index_built, int vocab_count, long total_postings) {
+void save_report(const char *report_filename, Document *docs, int doc_count, long total_terms, int index_built, VocabEntry *vocab, int vocab_count, long total_postings) {
     FILE *fp = fopen(report_filename, "w");
     if (fp == NULL) {
         printf("Error: Could not create report file '%s'.\n", report_filename);
         return;
+    }
+
+    int max_idx = 0;
+    int min_idx = 0;
+
+    for (int i = 1; i < doc_count; i++) {
+        if (docs[i].total_terms > docs[max_idx].total_terms) {
+            max_idx = i;
+        }
+        if (docs[i].total_terms < docs[min_idx].total_terms) {
+            min_idx = i;
+        }
     }
 
     double avg_terms = (doc_count > 0) ? ((double)total_terms / (double)doc_count) : 0.0;
@@ -943,7 +984,11 @@ void save_report(const char *report_filename, Document *docs, int doc_count, lon
     fprintf(fp, "------------------------------------------------------------\n");
     fprintf(fp, "Total Documents Loaded : %d\n", doc_count);
     fprintf(fp, "Total Searchable Terms : %ld\n", total_terms);
-    fprintf(fp, "Average Terms / Doc    : %.2f\n\n", avg_terms);
+    fprintf(fp, "Average Terms / Doc    : %.2f\n", avg_terms);
+    fprintf(fp, "Longest Document       : [ID %d] %s (%d terms)\n",
+            docs[max_idx].doc_id, docs[max_idx].filepath, docs[max_idx].total_terms);
+    fprintf(fp, "Shortest Document      : [ID %d] %s (%d terms)\n\n",
+            docs[min_idx].doc_id, docs[min_idx].filepath, docs[min_idx].total_terms);
 
     fprintf(fp, "2. INVERTED INDEX STATISTICS\n");
     fprintf(fp, "------------------------------------------------------------\n");
@@ -951,9 +996,11 @@ void save_report(const char *report_filename, Document *docs, int doc_count, lon
         double avg_postings = (vocab_count > 0) ? ((double)total_postings / (double)vocab_count) : 0.0;
         fprintf(fp, "Unique Indexed Terms   : %d\n", vocab_count);
         fprintf(fp, "Total Posting Entries  : %ld\n", total_postings);
-        fprintf(fp, "Average Docs / Term    : %.2f\n\n", avg_postings);
+        fprintf(fp, "Average Docs / Term    : %.2f\n", avg_postings);
+        fprint_term_frequency_summaries(fp, "Top 10 Collection Terms (Visual Summary)", vocab, vocab_count, -1, 10);
+        fprintf(fp, "\n");
     } else {
-        fprintf(fp, "Index Status           : Not built yet\n\n");
+        fprintf(fp, "Index Status           : Not built yet (run Option 2 first).\n\n");
     }
 
     fprintf(fp, "3. DOCUMENT SUMMARY\n");
@@ -1099,6 +1146,7 @@ int main(void) {
                 break;
 
             case 4:
+                // statistics also depend on having a loaded collection
                 if (!docs_loaded) {
                     printf("Please load the document collection first (Option 1).\n");
                     break;
@@ -1135,10 +1183,11 @@ int main(void) {
                     printf("Please load the document collection first (Option 1).\n");
                     break;
                 }
-                save_report("report.txt", docs, doc_count, total_terms, index_built, vocab_count, total_postings);
+                save_report("report.txt", docs, doc_count, total_terms, index_built, vocab, vocab_count, total_postings);
                 break;
 
             case 8:
+                // saving a usable index requires that it has been built already
                 if (!index_built) {
                     printf("Please build the inverted index first (Option 2).\n");
                     break;
@@ -1149,6 +1198,7 @@ int main(void) {
                 break;
 
             case 9:
+                // unload the current in-memory state before replacing it with index.dat
                 if (index_built) {
                     free_index(vocab, vocab_count);
                     vocab = NULL;
