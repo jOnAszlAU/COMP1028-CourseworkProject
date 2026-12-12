@@ -1046,6 +1046,7 @@ int main(void) {
     char input[MAX_QUERY_LEN];
 
     // keep showing the menu until the user chooses exit
+    printf("\nPresented by Group Green Blood\n");
     while (running) {
         // print the available menu actions and the current result count
         printf("\n=== Document Search & Information Retrieval System ===\n");
